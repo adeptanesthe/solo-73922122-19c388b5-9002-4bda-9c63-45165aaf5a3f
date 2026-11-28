@@ -32,6 +32,8 @@ class BookOut(BaseModel):
     symbol: str
     on_hand_shares: int
     available_shares: int
+    owed_shares: int = 0
+    net_shares: int
     created_at: str
     updated_at: str
 
@@ -72,6 +74,26 @@ class BatchOut(BaseModel):
     created_at: str
     recalled_at: str | None
     arrived_at: str | None
+    reversed_at: str | None = None
+    supplement_receipt_no: str | None = None
+    supplemented_at: str | None = None
+
+
+class ReversalCreate(BaseModel):
+    """Reverse a batch that was credited by mistake, effective on a new date."""
+
+    new_expected_arrival: date
+
+
+class SupplementCreate(BaseModel):
+    """Record the custodian's actual make-good for a reversed batch."""
+
+    receipt_no: str = Field(min_length=1, max_length=64)
+
+    @field_validator("receipt_no")
+    @classmethod
+    def receipt_not_blank(cls, value: str) -> str:
+        return _non_blank(value)
 
 
 class ExpectedArrivalUpdate(BaseModel):
@@ -86,6 +108,8 @@ class SettleResult(BaseModel):
     obligation: ObligationOut
     available_shares_before: int
     available_shares_after: int
+    owed_shares_before: int = 0
+    owed_shares_after: int = 0
 
 
 class ProjectionRow(BaseModel):
@@ -125,6 +149,8 @@ class RecallLetter(BaseModel):
 class PlanOut(BaseModel):
     feasible: bool
     current_available_shares: int
+    current_owed_shares: int = 0
+    net_available_shares: int = 0
     open_requirement_shares: int
     new_recalls: list[int]
     new_recall_letters: list[RecallLetter]

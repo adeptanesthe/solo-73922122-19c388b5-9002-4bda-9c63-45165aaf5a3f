@@ -23,8 +23,10 @@ from .schemas import (
     ObligationOut,
     PlanOut,
     RecallRequest,
+    ReversalCreate,
     SettleResult,
     StateOut,
+    SupplementCreate,
 )
 
 
@@ -39,7 +41,8 @@ app = FastAPI(
     version=__version__,
     description=(
         "单标的离线还券召回试算。录入现券、还券期限和借出批次，"
-        "求出费用最低的新增召回清单；支持发函、改预计日、整批到账与还券结清。"
+        "求出费用最低的新增召回清单；支持发函、改预计日、整批到账、"
+        "到账冲正、欠券分列、托管行补到确认与还券结清。"
     ),
     lifespan=lifespan,
 )
@@ -55,6 +58,8 @@ def _book_out(row: sqlite3.Row) -> BookOut:
         symbol=row["symbol"],
         on_hand_shares=row["on_hand_shares"],
         available_shares=row["available_shares"],
+        owed_shares=row["owed_shares"],
+        net_shares=row["available_shares"] - row["owed_shares"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
@@ -82,6 +87,9 @@ def _batch_out(row: sqlite3.Row) -> BatchOut:
         created_at=row["created_at"],
         recalled_at=row["recalled_at"],
         arrived_at=row["arrived_at"],
+        reversed_at=row["reversed_at"],
+        supplement_receipt_no=row["supplement_receipt_no"],
+        supplemented_at=row["supplemented_at"],
     )
 
 
@@ -169,12 +177,14 @@ def _plan_dict(connection: sqlite3.Connection) -> dict:
             expected_arrival=date.fromisoformat(row["expected_arrival"]),
             recall_fee=row["recall_fee"],
             status=row["status"],
+            reversed=row["reversed_at"] is not None,
         )
         for row in db.list_batches(connection)
         if row["status"] != "arrived"
     ]
     plan = build_plan(
         available_shares=book["available_shares"],
+        owed_shares=book["owed_shares"],
         obligations=obligations,
         batches=batches,
     )
@@ -211,6 +221,8 @@ def send_recalls(payload: RecallRequest) -> PlanOut:
                     status_code=409,
                     detail=f"批次 {row['id']} 已到账，无需也不能再发召回函",
                 )
+        # A reversed batch keeps its original letter, so re-sending its id is
+        # the same idempotent no-op as any other already-recalled batch.
         timestamp = db.now_iso()
         for row in rows:
             if row["status"] == "pending":
@@ -250,11 +262,122 @@ def update_expected_arrival(batch_id: int, payload: ExpectedArrivalUpdate) -> Ba
                 status_code=409,
                 detail=f"批次 {batch_id} 已整批到账，不能再改预计到账日",
             )
+        if row["reversed_at"] is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"批次 {batch_id} 已冲正，重报不得改期；"
+                    "新预计到账日已在冲正时确定"
+                ),
+            )
         connection.execute(
             "UPDATE batches SET expected_arrival = ? WHERE id = ?",
             (payload.expected_arrival.isoformat(), batch_id),
         )
         connection.execute("UPDATE book SET updated_at = ? WHERE id = 1", (db.now_iso(),))
+        return _batch_out(_get_batch_or_404(connection, batch_id))
+
+
+@app.post("/api/batches/{batch_id}/reverse", response_model=BatchOut)
+def reverse_arrival(batch_id: int, payload: ReversalCreate) -> BatchOut:
+    """Reverse a wrongly credited arrival exactly once.
+
+    The batch goes back to ``recalled`` on the supplied expected date.  Its
+    original recall letter and its fee stay in place, and every settled return
+    remains settled.  The credited shares leave the book; if that makes the
+    net position negative, the shortfall is carried as owed shares.
+    """
+    with db.write_transaction() as connection:
+        _require_book(connection)
+        row = _get_batch_or_404(connection, batch_id)
+        if row["reversed_at"] is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"批次 {batch_id} 已于 {row['reversed_at']} 冲正，每批只能冲正一次；"
+                    "重报不会改期，也不会再次扣券"
+                ),
+            )
+        if row["status"] != "arrived":
+            raise HTTPException(
+                status_code=409,
+                detail=f"批次 {batch_id} 当前为 {row['status']}，只有已到账批次才能冲正",
+            )
+        timestamp = db.now_iso()
+        updated = connection.execute(
+            """
+            UPDATE batches
+               SET status = 'recalled',
+                   expected_arrival = ?,
+                   arrived_at = NULL,
+                   reversed_at = ?,
+                   supplement_receipt_no = NULL,
+                   supplemented_at = NULL
+             WHERE id = ? AND status = 'arrived' AND reversed_at IS NULL
+            """,
+            (payload.new_expected_arrival.isoformat(), timestamp, batch_id),
+        )
+        if updated.rowcount != 1:
+            raise HTTPException(status_code=409, detail=f"批次 {batch_id} 冲正失败，请重试")
+        db.refresh_book(connection)
+        return _batch_out(_get_batch_or_404(connection, batch_id))
+
+
+@app.post("/api/batches/{batch_id}/supplement", response_model=BatchOut)
+def confirm_supplement(batch_id: int, payload: SupplementCreate) -> BatchOut:
+    """Record the custodian's actual make-good for a reversed batch, once.
+
+    The old arrival endpoint cannot restore the batch; this confirmation needs
+    the batch id and a fresh receipt number.  The make-good fills owed shares
+    first and only the surplus becomes available stock.
+    """
+    with db.write_transaction() as connection:
+        _require_book(connection)
+        row = _get_batch_or_404(connection, batch_id)
+        if row["reversed_at"] is None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"批次 {batch_id} 未经冲正，补到确认只适用于冲正过的批次",
+            )
+        if row["status"] == "arrived":
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"批次 {batch_id} 已于 {row['supplemented_at']} 凭回单 "
+                    f"{row['supplement_receipt_no']} 补到入账，每批只能确认一次"
+                ),
+            )
+        duplicate = connection.execute(
+            "SELECT id FROM batches WHERE supplement_receipt_no = ? AND id != ?",
+            (payload.receipt_no, batch_id),
+        ).fetchone()
+        if duplicate is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"回单号 {payload.receipt_no} 已用于批次 {duplicate['id']}",
+            )
+        timestamp = db.now_iso()
+        try:
+            updated = connection.execute(
+                """
+                UPDATE batches
+                   SET status = 'arrived',
+                       arrived_at = ?,
+                       supplemented_at = ?,
+                       supplement_receipt_no = ?
+                 WHERE id = ? AND status = 'recalled' AND reversed_at IS NOT NULL
+                """,
+                (timestamp, timestamp, payload.receipt_no, batch_id),
+            )
+        except sqlite3.IntegrityError:
+            # The unique receipt index caught a concurrent reuse.
+            raise HTTPException(
+                status_code=409,
+                detail=f"回单号 {payload.receipt_no} 已被其他批次使用",
+            ) from None
+        if updated.rowcount != 1:
+            raise HTTPException(status_code=409, detail=f"批次 {batch_id} 补到确认失败，请重试")
+        db.refresh_book(connection)
         return _batch_out(_get_batch_or_404(connection, batch_id))
 
 
@@ -264,6 +387,16 @@ def confirm_arrival(batch_id: int) -> BatchOut:
     with db.write_transaction() as connection:
         _require_book(connection)
         row = _get_batch_or_404(connection, batch_id)
+        if row["reversed_at"] is not None:
+            # Even once a make-good has been recorded, this batch must never
+            # re-enter through the ordinary arrival endpoint.
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"批次 {batch_id} 已冲正，旧到账接口不能补回该批；"
+                    "请用补到确认接口凭新回单号入账"
+                ),
+            )
         if row["status"] == "arrived":
             # Idempotent retry: no second credit.
             return _batch_out(row)
@@ -284,16 +417,17 @@ def confirm_arrival(batch_id: int) -> BatchOut:
         if updated.rowcount != 1:
             # Lost a race despite BEGIN IMMEDIATE; re-read and do not credit twice.
             return _batch_out(_get_batch_or_404(connection, batch_id))
-        connection.execute(
-            "UPDATE book SET available_shares = available_shares + ?, updated_at = ? WHERE id = 1",
-            (row["shares"], timestamp),
-        )
+        db.refresh_book(connection)
         return _batch_out(_get_batch_or_404(connection, batch_id))
 
 
 @app.post("/api/obligations/{obligation_id}/settle", response_model=SettleResult)
 def settle_obligation(obligation_id: int) -> SettleResult:
-    """Settle one open obligation in full if the book has enough available stock."""
+    """Settle one open obligation in full if the book has enough available stock.
+
+    Only the available side can settle; as long as shares are owed, no
+    obligation can be closed because arrivals must cover the shortfall first.
+    """
     with db.write_transaction() as connection:
         book = _require_book(connection)
         row = _get_obligation_or_404(connection, obligation_id)
@@ -302,6 +436,14 @@ def settle_obligation(obligation_id: int) -> SettleResult:
                 status_code=409, detail=f"还券记录 {obligation_id} 已结清，不能重复结清"
             )
         before = book["available_shares"]
+        owed = book["owed_shares"]
+        if owed > 0:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"账面仍有欠券 {owed} 股；后续到账须先抵欠券，余券足额才可结清还券"
+                ),
+            )
         if before < row["shares"]:
             raise HTTPException(
                 status_code=409,
@@ -322,4 +464,6 @@ def settle_obligation(obligation_id: int) -> SettleResult:
             obligation=_obligation_out(_get_obligation_or_404(connection, obligation_id)),
             available_shares_before=before,
             available_shares_after=before - row["shares"],
+            owed_shares_before=owed,
+            owed_shares_after=owed,
         )

@@ -6,9 +6,13 @@ worst-case and fee-minimisation rules can be tested in isolation.
 Key semantics
 -------------
 * ``available_shares`` is the latest book: stock on hand plus every batch
-  already confirmed as arrived, less every return already settled.
+  already confirmed as arrived, less every return already settled.  Owed
+  shares (from reversing an arrival that was already used to settle) are a
+  separate liability; the planning base is ``available - owed``.
 * A batch in status ``recalled`` is already committed: its expected shares
-  count towards the projection and its fee is *not* charged again.
+  count towards the projection and its fee is *not* charged again.  A
+  *reversed* batch keeps its original recall letter, so it is also counted
+  as committed (no new fee) but on its new expected arrival date.
 * A batch in status ``pending`` is optional.  Selecting it models sending a
   new recall letter and charges its whole-batch fee.
 * A batch in status ``arrived`` is already inside ``available_shares`` and is
@@ -47,6 +51,7 @@ class PlanBatch:
     expected_arrival: date
     recall_fee: int
     status: str  # pending | recalled | arrived
+    reversed: bool = False  # reversed arrival: committed letter, new date
 
 
 @dataclass(frozen=True)
@@ -189,14 +194,22 @@ def build_plan(
     available_shares: int,
     obligations: Sequence[PlanObligation],
     batches: Sequence[PlanBatch],
+    owed_shares: int = 0,
 ) -> dict:
     """Return the cheapest set of new recall letters, or the worst gaps.
 
-    ``obligations`` must contain open obligations only.
+    ``obligations`` must contain open obligations only.  ``owed_shares`` is
+    the shortfall left by reversed arrivals; planning starts from the net
+    position ``available_shares - owed_shares``.
     """
 
     dates, required, open_requirement = _requirements(obligations)
-    fixed_batches = [batch for batch in batches if batch.status == "recalled"]
+    base_shares = available_shares - owed_shares
+    fixed_batches = [
+        batch
+        for batch in batches
+        if batch.status == "recalled" or (batch.reversed and batch.status != "arrived")
+    ]
     pending_batches = [batch for batch in batches if batch.status == "pending"]
     fixed_ids = sorted(batch.id for batch in fixed_batches)
     # "Letter every remaining batch" is the no-solution report's scenario.  It
@@ -208,6 +221,8 @@ def build_plan(
         return {
             "feasible": True,
             "current_available_shares": available_shares,
+            "current_owed_shares": owed_shares,
+            "net_available_shares": base_shares,
             "open_requirement_shares": 0,
             "new_recalls": [],
             "new_recall_letters": [],
@@ -221,7 +236,7 @@ def build_plan(
     borrowers = sorted({batch.borrower for batch in fixed_batches + pending_batches})
     state = _SelectionState(
         dates=dates,
-        available_shares=available_shares,
+        available_shares=base_shares,
         fixed_batches=fixed_batches,
         borrowers=borrowers,
     )
@@ -243,6 +258,8 @@ def build_plan(
         return {
             "feasible": True,
             "current_available_shares": available_shares,
+            "current_owed_shares": owed_shares,
+            "net_available_shares": base_shares,
             "open_requirement_shares": open_requirement,
             "new_recalls": list(ids),
             "new_recall_letters": [],
@@ -258,6 +275,8 @@ def build_plan(
             return result(0, 0)
         return _no_solution_result(
             available_shares=available_shares,
+            owed_shares=owed_shares,
+            base_shares=base_shares,
             open_requirement=open_requirement,
             required=required,
             state=state,
@@ -273,6 +292,8 @@ def build_plan(
     if not state.feasible(required):
         return _no_solution_result(
             available_shares=available_shares,
+            owed_shares=owed_shares,
+            base_shares=base_shares,
             open_requirement=open_requirement,
             required=required,
             state=state,
@@ -333,7 +354,7 @@ def build_plan(
     # Rebuild the winning projection from the book.
     final_state = _SelectionState(
         dates=dates,
-        available_shares=available_shares,
+        available_shares=base_shares,
         fixed_batches=fixed_batches,
         borrowers=borrowers,
     )
@@ -347,6 +368,8 @@ def build_plan(
 def _no_solution_result(
     *,
     available_shares: int,
+    owed_shares: int,
+    base_shares: int,
     open_requirement: int,
     required: Sequence[int],
     state: _SelectionState,
@@ -374,6 +397,8 @@ def _no_solution_result(
     return {
         "feasible": False,
         "current_available_shares": available_shares,
+        "current_owed_shares": owed_shares,
+        "net_available_shares": base_shares,
         "open_requirement_shares": open_requirement,
         "new_recalls": [],
         "new_recall_letters": [],

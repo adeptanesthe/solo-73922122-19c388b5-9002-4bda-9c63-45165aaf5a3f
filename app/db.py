@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS book (
     symbol            TEXT    NOT NULL,
     on_hand_shares    INTEGER NOT NULL CHECK (on_hand_shares >= 0),
     available_shares  INTEGER NOT NULL CHECK (available_shares >= 0),
+    owed_shares       INTEGER NOT NULL DEFAULT 0 CHECK (owed_shares >= 0),
     created_at        TEXT    NOT NULL,
     updated_at        TEXT    NOT NULL
 );
@@ -36,20 +37,36 @@ CREATE TABLE IF NOT EXISTS obligations (
 );
 
 CREATE TABLE IF NOT EXISTS batches (
-    id                INTEGER PRIMARY KEY AUTOINCREMENT,
-    borrower          TEXT    NOT NULL,
-    shares            INTEGER NOT NULL CHECK (shares > 0),
-    expected_arrival  TEXT    NOT NULL,
-    recall_fee        INTEGER NOT NULL CHECK (recall_fee >= 0),
-    status            TEXT    NOT NULL CHECK (status IN ('pending', 'recalled', 'arrived')),
-    created_at        TEXT    NOT NULL,
-    recalled_at       TEXT,
-    arrived_at        TEXT
+    id                     INTEGER PRIMARY KEY AUTOINCREMENT,
+    borrower               TEXT    NOT NULL,
+    shares                 INTEGER NOT NULL CHECK (shares > 0),
+    expected_arrival       TEXT    NOT NULL,
+    recall_fee             INTEGER NOT NULL CHECK (recall_fee >= 0),
+    status                 TEXT    NOT NULL CHECK (status IN ('pending', 'recalled', 'arrived')),
+    created_at             TEXT    NOT NULL,
+    recalled_at            TEXT,
+    arrived_at             TEXT,
+    reversed_at            TEXT,
+    supplement_receipt_no  TEXT,
+    supplemented_at        TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_obligations_status ON obligations(status);
 CREATE INDEX IF NOT EXISTS idx_batches_status ON batches(status);
 """
+
+# Columns added after the first release.  ``init_db`` adds them in place so an
+# existing SQLite ledger keeps working without a manual migration step.
+ADDED_COLUMNS: dict[str, dict[str, str]] = {
+    "book": {
+        "owed_shares": "INTEGER NOT NULL DEFAULT 0 CHECK (owed_shares >= 0)",
+    },
+    "batches": {
+        "reversed_at": "TEXT",
+        "supplement_receipt_no": "TEXT",
+        "supplemented_at": "TEXT",
+    },
+}
 
 
 def database_path() -> Path:
@@ -84,8 +101,50 @@ def init_db(path: Path | None = None) -> None:
     connection = connect(path)
     try:
         connection.executescript(SCHEMA)
+        _add_missing_columns(connection)
+        _ensure_post_migration_indexes(connection)
+        # Re-derive the split between available and owed shares from the
+        # persisted ledger.  This both reconciles an older book and makes the
+        # owed-share rule survive a restart.
+        if get_book(connection) is not None:
+            refresh_book(connection)
     finally:
         connection.close()
+
+
+def _ensure_post_migration_indexes(connection: sqlite3.Connection) -> None:
+    """Indexes that reference columns added after the first release.
+
+    They cannot live in ``SCHEMA`` because on an old ledger that script runs
+    before the columns exist.
+    """
+    connection.execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_batches_supplement_receipt
+            ON batches(supplement_receipt_no)
+         WHERE supplement_receipt_no IS NOT NULL
+        """
+    )
+
+
+def _add_missing_columns(connection: sqlite3.Connection) -> None:
+    """Bring a ledger created by an earlier release up to the current schema.
+
+    ``CREATE TABLE IF NOT EXISTS`` leaves existing tables untouched, so columns
+    introduced later (the owed-share split and the reversal/supplement audit
+    trail) are added in place.  Existing rows get their defaults, which keeps a
+    live SQLite book usable across restarts and upgrades.
+    """
+    for table, columns in ADDED_COLUMNS.items():
+        existing = {
+            row["name"]
+            for row in connection.execute(f"PRAGMA table_info({table})").fetchall()
+        }
+        for name, definition in columns.items():
+            if name not in existing:
+                connection.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+                )
 
 
 @contextmanager
@@ -126,46 +185,90 @@ def write_transaction() -> Iterator[sqlite3.Connection]:
         connection.close()
 
 
-def recompute_available(connection: sqlite3.Connection, on_hand_shares: int) -> int:
+def ledger_totals(connection: sqlite3.Connection) -> tuple[int, int]:
+    """Return (arrived shares, settled return shares) from the persisted rows.
+
+    A reversed batch is no longer ``arrived``, so it drops out of the arrived
+    sum while any return settled against it stays settled.  The split below
+    turns that difference into owed shares.
+    """
     arrived = connection.execute(
         "SELECT COALESCE(SUM(shares), 0) FROM batches WHERE status = 'arrived'"
     ).fetchone()[0]
     settled = connection.execute(
         "SELECT COALESCE(SUM(shares), 0) FROM obligations WHERE status = 'settled'"
     ).fetchone()[0]
-    return on_hand_shares + arrived - settled
+    return arrived, settled
+
+
+def split_stock(on_hand_shares: int, arrived: int, settled: int) -> tuple[int, int]:
+    """Split the ledger into (available, owed) shares.
+
+    The net position is on-hand stock plus arrived batches less settled
+    returns.  When a custodian withdrawal removes an already-credited arrival
+    after a return was settled against it, the net can go negative; that
+    shortfall is carried as *owed* shares instead of a negative available
+    balance.  Later arrivals fill the owed side first, and only the surplus
+    becomes available.
+    """
+    net = on_hand_shares + arrived - settled
+    return max(net, 0), max(-net, 0)
+
+
+def refresh_book(connection: sqlite3.Connection) -> sqlite3.Row | None:
+    """Re-derive the available/owed split from the current ledger rows.
+
+    ``available - owed`` is exactly ``on_hand + arrived - settled``, so the
+    pair always reconciles with the persisted rows after a restart.
+    """
+    book = get_book(connection)
+    if book is None:
+        return None
+    arrived, settled = ledger_totals(connection)
+    available, owed = split_stock(book["on_hand_shares"], arrived, settled)
+    connection.execute(
+        "UPDATE book SET available_shares = ?, owed_shares = ?, updated_at = ? WHERE id = 1",
+        (available, owed, now_iso()),
+    )
+    return get_book(connection)
 
 
 def upsert_book(connection: sqlite3.Connection, symbol: str, on_hand_shares: int) -> sqlite3.Row:
     """Create the book, or correct the on-hand figure and re-derive the book.
 
     ``on_hand_shares`` is the spot position before arrived loans and settled
-    returns are applied.  Re-deriving keeps the live available figure
-    consistent when a correction is made.
+    returns are applied.  A correction must leave the net position
+    (``available - owed``) non-negative: a shortage may only arise from a
+    custodian withdrawal, never from editing the spot figure.
     """
-    available = recompute_available(connection, on_hand_shares)
-    if available < 0:
+    arrived, settled = ledger_totals(connection)
+    net = on_hand_shares + arrived - settled
+    if net < 0:
         raise BookInvariantError(
-            "现券股数不足以覆盖已结清还券与已到账借出股票的轧差，可用股数为负"
+            "更正后的净额（现券 + 已到账 − 已结清）为负；欠券只能由冲正产生，"
+            "请核实现券股数"
         )
+    available, owed = split_stock(on_hand_shares, arrived, settled)
     timestamp = now_iso()
     existing = connection.execute("SELECT id, created_at FROM book WHERE id = 1").fetchone()
     if existing is None:
         connection.execute(
             """
-            INSERT INTO book (id, symbol, on_hand_shares, available_shares, created_at, updated_at)
-            VALUES (1, ?, ?, ?, ?, ?)
+            INSERT INTO book
+                (id, symbol, on_hand_shares, available_shares, owed_shares, created_at, updated_at)
+            VALUES (1, ?, ?, ?, ?, ?, ?)
             """,
-            (symbol, on_hand_shares, available, timestamp, timestamp),
+            (symbol, on_hand_shares, available, owed, timestamp, timestamp),
         )
     else:
         connection.execute(
             """
             UPDATE book
-               SET symbol = ?, on_hand_shares = ?, available_shares = ?, updated_at = ?
+               SET symbol = ?, on_hand_shares = ?, available_shares = ?, owed_shares = ?,
+                   updated_at = ?
              WHERE id = 1
             """,
-            (symbol, on_hand_shares, available, timestamp),
+            (symbol, on_hand_shares, available, owed, timestamp),
         )
     return get_book(connection)
 

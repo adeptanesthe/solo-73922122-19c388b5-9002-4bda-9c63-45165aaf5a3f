@@ -213,3 +213,85 @@ def test_available_shares_reduce_the_letters_needed():
     assert result["feasible"] is True
     assert result["new_recalls"] == []
     assert result["new_fee_total"] == 0
+
+
+def test_planning_starts_from_available_minus_owed():
+    result = build_plan(
+        available_shares=100,
+        owed_shares=60,
+        obligations=[obligation(1, 5, 100)],
+        batches=[batch(1, "A", 100, 1, 5), batch(2, "B", 100, 1, 6)],
+    )
+    # Net starting stock is 40 rather than 100, so losing either single
+    # borrower would leave 40 against a 100-share need; both letters are
+    # required.  A starting base of 100 would have made one letter enough.
+    assert result["current_available_shares"] == 100
+    assert result["current_owed_shares"] == 60
+    assert result["net_available_shares"] == 40
+    assert result["new_recalls"] == [1, 2]
+    assert result["new_fee_total"] == 11
+    assert result["projection"][0]["all_batches_available_cumulative"] == 240
+    assert result["projection"][0]["worst_case_available_cumulative"] == 140
+
+
+def test_owed_shares_can_make_the_plan_infeasible():
+    result = build_plan(
+        available_shares=50,
+        owed_shares=50,
+        obligations=[obligation(1, 5, 100)],
+        batches=[batch(1, "A", 100, 1, 5, status="recalled")],
+    )
+    # Net base is 0; the committed letter gives 100, but losing borrower A
+    # leaves 0 against a 100-share need.
+    assert result["feasible"] is False
+    assert result["no_solution"]["dates"][0]["gap"] == 100
+    assert result["no_solution"]["dates"][0]["worst_case_available_cumulative"] == 0
+
+
+def test_reversed_batch_keeps_its_letter_and_new_date():
+    result = build_plan(
+        available_shares=100,
+        obligations=[obligation(1, 10, 150)],
+        batches=[
+            PlanBatch(1, "A", 100, day(4), 77, "recalled", reversed=True),
+            batch(2, "B", 100, 5, 9),
+        ],
+    )
+    # The reversed batch is committed under its original letter: no new fee,
+    # contributes on its new date, and subjects borrower A to the failure rule.
+    assert result["already_recalled"] == [1]
+    assert result["new_recalls"] == [2]
+    assert result["new_fee_total"] == 9
+    first = result["projection"][0]
+    assert first["all_batches_available_cumulative"] == 300
+    assert first["worst_case_failed_borrower"] == "A"
+    assert first["worst_case_available_cumulative"] == 200
+
+
+def test_reversed_batch_uses_its_new_date_not_the_old_arrival():
+    batches = [
+        PlanBatch(1, "A", 100, day(11), 77, "recalled", reversed=True),
+        batch(2, "B", 100, 5, 9),
+    ]
+    late = build_plan(
+        available_shares=100,
+        obligations=[obligation(1, 10, 150)],
+        batches=batches,
+    )
+    # A's new expected arrival is after the deadline, so it contributes
+    # nothing and the plan cannot be saved by its old arrival date.
+    assert late["feasible"] is False
+    assert late["no_solution"]["dates"][0]["all_batches_available_cumulative"] == 200
+
+    on_time = build_plan(
+        available_shares=150,
+        obligations=[obligation(1, 10, 150)],
+        batches=[
+            PlanBatch(1, "A", 100, day(9), 77, "recalled", reversed=True),
+            batch(2, "B", 100, 5, 9),
+        ],
+    )
+    assert on_time["feasible"] is True
+    assert on_time["new_recalls"] == []
+    assert on_time["projection"][0]["all_batches_available_cumulative"] == 250
+    assert on_time["projection"][0]["worst_case_available_cumulative"] == 150

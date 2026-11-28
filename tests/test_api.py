@@ -278,3 +278,331 @@ def test_unknown_ids_return_404(client):
         ).status_code
         == 404
     )
+    assert (
+        client.post(
+            "/api/batches/999/reverse",
+            json={"new_expected_arrival": "2026-12-01"},
+        ).status_code
+        == 404
+    )
+    assert (
+        client.post(
+            "/api/batches/999/supplement", json={"receipt_no": "R-1"}
+        ).status_code
+        == 404
+    )
+
+
+def reverse(client, batch_id, new_arrival="2026-12-20"):
+    return client.post(
+        f"/api/batches/{batch_id}/reverse",
+        json={"new_expected_arrival": new_arrival},
+    )
+
+
+def test_reversal_restores_recalled_batch_and_keeps_letter_and_settlements(client):
+    setup_book(client, on_hand_shares=0)
+    batch_id = add_batch(client, "A", 100, "2026-12-02", 5)
+    obligation = add_obligation(client, "2026-12-10", 100)
+    client.post("/api/recalls", json={"batch_ids": [batch_id]})
+    client.post(f"/api/batches/{batch_id}/arrive")
+    assert client.post(f"/api/obligations/{obligation}/settle").status_code == 200
+    assert client.get("/api/state").json()["book"]["available_shares"] == 0
+
+    response = reverse(client, batch_id, "2026-12-20")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "recalled"
+    assert body["expected_arrival"] == "2026-12-20"
+    assert body["arrived_at"] is None
+    assert body["reversed_at"] is not None
+    assert body["recalled_at"] is not None  # original letter is preserved
+
+    state = client.get("/api/state").json()
+    assert state["book"]["available_shares"] == 0
+    assert state["book"]["owed_shares"] == 100
+    assert state["book"]["net_shares"] == -100
+    # The settled return stays settled; no second deduction happens.
+    assert [item["status"] for item in state["obligations"]] == ["settled"]
+
+    # The batch is back to recalled: no new fee and projected on the new date.
+    plan = client.get("/api/plan").json()
+    assert plan["already_recalled"] == [batch_id]
+    assert plan["new_recalls"] == []
+    assert plan["current_owed_shares"] == 100
+    assert plan["net_available_shares"] == -100
+
+
+def test_reversal_is_allowed_only_once_and_blocks_old_paths(client):
+    setup_book(client, on_hand_shares=0)
+    batch_id = add_batch(client, "A", 100, "2026-12-02", 5)
+    client.post("/api/recalls", json={"batch_ids": [batch_id]})
+    client.post(f"/api/batches/{batch_id}/arrive")
+    assert reverse(client, batch_id, "2026-12-20").status_code == 200
+
+    # A second reversal is rejected: no date change and no second deduction.
+    second = reverse(client, batch_id, "2026-12-25")
+    assert second.status_code == 409
+    state = client.get("/api/state").json()
+    batch = state["batches"][0]
+    assert batch["expected_arrival"] == "2026-12-20"
+    # Nothing was settled against this credit, so there is no shortfall: the
+    # reversal simply removes the 100 shares from the available side.
+    assert state["book"]["available_shares"] == 0
+    assert state["book"]["owed_shares"] == 0
+
+    # Re-reporting the letter is an idempotent no-op, not a re-charge.
+    again = client.post("/api/recalls", json={"batch_ids": [batch_id]})
+    assert again.status_code == 200
+    assert again.json()["already_recalled"] == [batch_id]
+
+    # Re-reporting cannot change the date.
+    patched = client.patch(
+        f"/api/batches/{batch_id}/expected-arrival",
+        json={"expected_arrival": "2026-12-28"},
+    )
+    assert patched.status_code == 409
+
+    # The old arrival endpoint cannot restore the reversed batch.
+    old = client.post(f"/api/batches/{batch_id}/arrive")
+    assert old.status_code == 409
+    assert client.get("/api/state").json()["book"]["available_shares"] == 0
+
+
+def test_reversal_requires_an_arrived_batch(client):
+    setup_book(client)
+    pending = add_batch(client, "A", 10, "2026-12-02", 0)
+    assert reverse(client, pending).status_code == 409
+    client.post("/api/recalls", json={"batch_ids": [pending]})
+    assert reverse(client, pending).status_code == 409
+
+
+def test_supplement_offsets_owed_first_then_becomes_available(client):
+    setup_book(client, on_hand_shares=0)
+    reversed_batch = add_batch(client, "A", 300, "2026-12-02", 0)
+    other = add_batch(client, "B", 200, "2026-12-03", 0)
+    obligation = add_obligation(client, "2026-12-10", 400)
+    client.post("/api/recalls", json={"batch_ids": [reversed_batch, other]})
+    client.post(f"/api/batches/{reversed_batch}/arrive")
+    client.post(f"/api/batches/{other}/arrive")
+    assert client.post(f"/api/obligations/{obligation}/settle").status_code == 200
+    assert client.get("/api/state").json()["book"]["available_shares"] == 100
+
+    # Reversing the 300-share batch removes the 100 available shares and
+    # leaves a 200-share shortfall.
+    assert reverse(client, reversed_batch, "2026-12-20").status_code == 200
+    state = client.get("/api/state").json()
+    assert state["book"]["available_shares"] == 0
+    assert state["book"]["owed_shares"] == 200
+    assert state["book"]["net_shares"] == -200
+
+    # A new return is still blocked while shares are owed.
+    new_obligation = add_obligation(client, "2026-12-30", 10)
+    blocked = client.post(f"/api/obligations/{new_obligation}/settle")
+    assert blocked.status_code == 409
+    assert "欠券" in blocked.json()["detail"]
+
+    # The 300-share make-good fills the 200 owed first; the 100 surplus
+    # becomes available.
+    confirmed = client.post(
+        f"/api/batches/{reversed_batch}/supplement", json={"receipt_no": "R-1"}
+    )
+    assert confirmed.status_code == 200, confirmed.text
+    state = client.get("/api/state").json()
+    assert state["book"]["owed_shares"] == 0
+    assert state["book"]["available_shares"] == 100
+    assert state["book"]["net_shares"] == 100
+
+    # The small return can now settle, leaving 90 available.
+    settled = client.post(f"/api/obligations/{new_obligation}/settle")
+    assert settled.status_code == 200
+    assert settled.json()["available_shares_after"] == 90
+
+
+def test_supplement_needs_a_reversed_batch_and_is_once_only(client):
+    setup_book(client, on_hand_shares=0)
+    batch_id = add_batch(client, "A", 300, "2026-12-02", 0)
+    client.post("/api/recalls", json={"batch_ids": [batch_id]})
+    # Not reversed yet: supplement is rejected.
+    assert (
+        client.post(
+            f"/api/batches/{batch_id}/supplement", json={"receipt_no": "R-1"}
+        ).status_code
+        == 409
+    )
+    client.post(f"/api/batches/{batch_id}/arrive")
+    assert reverse(client, batch_id, "2026-12-20").status_code == 200
+
+    first = client.post(
+        f"/api/batches/{batch_id}/supplement", json={"receipt_no": "R-1"}
+    )
+    assert first.status_code == 200, first.text
+    body = first.json()
+    assert body["status"] == "arrived"
+    assert body["supplement_receipt_no"] == "R-1"
+    state = client.get("/api/state").json()
+    assert state["book"]["owed_shares"] == 0
+    assert state["book"]["available_shares"] == 300
+
+    # A retry, even with a fresh receipt, must not credit twice.
+    second = client.post(
+        f"/api/batches/{batch_id}/supplement", json={"receipt_no": "R-2"}
+    )
+    assert second.status_code == 409
+    assert client.get("/api/state").json()["book"]["available_shares"] == 300
+
+    # Nor can the batch be reversed a second time after the make-good.
+    assert reverse(client, batch_id).status_code == 409
+
+    # The old arrival endpoint still refuses a reversed batch even after the
+    # make-good, and does not credit it again.
+    retry = client.post(f"/api/batches/{batch_id}/arrive")
+    assert retry.status_code == 409
+    assert client.get("/api/state").json()["book"]["available_shares"] == 300
+
+
+def test_supplement_receipt_must_be_unique(client):
+    setup_book(client, on_hand_shares=0)
+    first = add_batch(client, "A", 100, "2026-12-02", 0)
+    second = add_batch(client, "B", 100, "2026-12-02", 0)
+    client.post("/api/recalls", json={"batch_ids": [first, second]})
+    client.post(f"/api/batches/{first}/arrive")
+    client.post(f"/api/batches/{second}/arrive")
+    client.post("/api/obligations", json={"due_date": "2026-12-10", "shares": 200})
+    assert reverse(client, first, "2026-12-20").status_code == 200
+    assert reverse(client, second, "2026-12-21").status_code == 200
+    assert (
+        client.post(
+            f"/api/batches/{first}/supplement", json={"receipt_no": "R-9"}
+        ).status_code
+        == 200
+    )
+    duplicate = client.post(
+        f"/api/batches/{second}/supplement", json={"receipt_no": "R-9"}
+    )
+    assert duplicate.status_code == 409
+    assert "回单号" in duplicate.json()["detail"]
+
+
+def test_correction_must_keep_net_non_negative_after_reversal(client):
+    setup_book(client, on_hand_shares=0)
+    batch_id = add_batch(client, "A", 100, "2026-12-02", 0)
+    obligation = add_obligation(client, "2026-12-10", 100)
+    client.post("/api/recalls", json={"batch_ids": [batch_id]})
+    client.post(f"/api/batches/{batch_id}/arrive")
+    client.post(f"/api/obligations/{obligation}/settle")
+    assert reverse(client, batch_id, "2026-12-20").status_code == 200
+
+    # Net is -100; any correction must not leave it negative.
+    rejected = client.put(
+        "/api/book", json={"symbol": "600000", "on_hand_shares": 0}
+    )
+    assert rejected.status_code == 409
+    assert client.get("/api/state").json()["book"]["owed_shares"] == 100
+    # Raising on-hand to cover the shortfall is allowed and clears owed.
+    accepted = client.put(
+        "/api/book", json={"symbol": "600000", "on_hand_shares": 100}
+    )
+    assert accepted.status_code == 200
+    assert accepted.json()["net_shares"] == 0
+    assert accepted.json()["owed_shares"] == 0
+
+
+def test_state_survives_restart_with_owed_balance(client):
+    setup_book(client, on_hand_shares=0)
+    batch_id = add_batch(client, "A", 100, "2026-12-02", 0)
+    obligation = add_obligation(client, "2026-12-10", 100)
+    client.post("/api/recalls", json={"batch_ids": [batch_id]})
+    client.post(f"/api/batches/{batch_id}/arrive")
+    client.post(f"/api/obligations/{obligation}/settle")
+    assert reverse(client, batch_id, "2026-12-20").status_code == 200
+    # Re-open the same database: the split is re-derived from the ledger.
+    from fastapi.testclient import TestClient as FreshClient
+
+    import app.main as main_module
+
+    with FreshClient(main_module.app) as fresh:
+        state = fresh.get("/api/state").json()
+        assert state["book"]["available_shares"] == 0
+        assert state["book"]["owed_shares"] == 100
+        assert state["batches"][0]["reversed_at"] is not None
+        plan = fresh.get("/api/plan").json()
+        assert plan["net_available_shares"] == -100
+        # The rules still hold after restart.
+        assert fresh.post(f"/api/batches/{batch_id}/arrive").status_code == 409
+        assert (
+            fresh.post(
+                f"/api/batches/{batch_id}/supplement", json={"receipt_no": "R-2"}
+            ).status_code
+            == 200
+        )
+        after = fresh.get("/api/state").json()["book"]
+        assert after["available_shares"] == 0
+        assert after["owed_shares"] == 0
+
+
+def test_old_schema_database_is_migrated(tmp_path, monkeypatch):
+    import sqlite3
+
+    legacy = tmp_path / "legacy.db"
+    connection = sqlite3.connect(legacy)
+    connection.executescript(
+        """
+        CREATE TABLE book (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            symbol TEXT NOT NULL,
+            on_hand_shares INTEGER NOT NULL CHECK (on_hand_shares >= 0),
+            available_shares INTEGER NOT NULL CHECK (available_shares >= 0),
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE obligations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            due_date TEXT NOT NULL,
+            shares INTEGER NOT NULL CHECK (shares > 0),
+            status TEXT NOT NULL CHECK (status IN ('open', 'settled')),
+            created_at TEXT NOT NULL,
+            settled_at TEXT
+        );
+        CREATE TABLE batches (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            borrower TEXT NOT NULL,
+            shares INTEGER NOT NULL CHECK (shares > 0),
+            expected_arrival TEXT NOT NULL,
+            recall_fee INTEGER NOT NULL CHECK (recall_fee >= 0),
+            status TEXT NOT NULL CHECK (status IN ('pending', 'recalled', 'arrived')),
+            created_at TEXT NOT NULL,
+            recalled_at TEXT,
+            arrived_at TEXT
+        );
+        INSERT INTO book VALUES
+            (1, '600000', 50, 50, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+        INSERT INTO batches
+            (borrower, shares, expected_arrival, recall_fee, status, created_at, recalled_at)
+        VALUES ('A', 100, '2026-12-02', 5, 'recalled', '2026-01-01T00:00:00+00:00',
+                '2026-01-01T00:00:00+00:00');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    monkeypatch.setenv("DATABASE_PATH", str(legacy))
+    import importlib
+
+    import app.db as db_module
+    import app.main as main_module
+
+    importlib.reload(db_module)
+    importlib.reload(main_module)
+    from fastapi.testclient import TestClient as FreshClient
+
+    with FreshClient(main_module.app) as fresh:
+        state = fresh.get("/api/state").json()
+        assert state["book"]["available_shares"] == 50
+        assert state["book"]["owed_shares"] == 0
+        assert state["batches"][0]["expected_arrival"] == "2026-12-02"
+        assert state["batches"][0]["reversed_at"] is None
+        assert fresh.get("/api/plan").status_code == 200
+        assert fresh.post("/api/batches/1/arrive").status_code == 200
+        assert fresh.get("/api/state").json()["book"]["available_shares"] == 150
+
